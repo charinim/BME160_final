@@ -1,381 +1,466 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """
 calculate_summary_stats_v3.py
 
-Based on the original script by Miten Jain, this version:
-  1. Requires a --size option (in gigabases) to set the genome size.
-  2. Adds a --dir option which accepts a directory or wildcard pattern. When provided,
-     the script will expand the pattern, search each matching directory recursively for
-     files starting with "sequencing_summary" OR ending with "_summary.txt.gz", 
-     process each file individually, and output a CSV table.
-  3. Adds a --shortname option that accepts "yes" (default) or "no". If "yes", the "File" field is replaced
-     by the second field of the file path (delimited by '/'); if "no", the full file path is used.
-  4. Adds a --append option (default "fast") to append an underscore and a string to the file name.
-     If you don't want anything appended, use --no-append to override --append.
-  5. Uses the **first field of each read's pod5 filename** (split on _) as "flowcell_id".  
-  6. Now supports both regular summary files (with "filename" column) and live basecalling 
-     summary files (with "filename_pod5" column).
+Assignment version – complete, self-contained script.
 
-Usage Examples:
-  Aggregated mode (default behavior, with shortname and appended "fast"):
-    python calculate_summary_stats_v3.py --size 3.3 file1.txt file2.txt
+What this script does
+=====================
+Given one or more Oxford Nanopore Dorado *sequencing summary* files
+(TSV, plain or gzipped), it computes:
 
-  Directory mode (with default --shortname and appended "_fast"):
-    python calculate_summary_stats_v3.py --size 3.3 --dir "*EnTEX*"
+Per-file metrics
+----------------
+* total_reads                – number of reads
+* total_bases               – sum of sequence_length_template
+* read_N50                  – N50 of read lengths (in bases)
+* Gb                        – total_bases / 1e9
+* coverage                  – total_bases / genome_size (genome_size given in Gb)
+* coverage_100kb_plus       – coverage contributed by reads >= 100,000 bp
+* coverage_200kb_plus       – same for >= 200,000 bp
+* coverage_300kb_plus
+* coverage_400kb_plus
+* coverage_500kb_plus
+* coverage_1Mb_plus         – coverage from reads >= 1,000,000 bp
+* whales                    – number of reads >= 1,000,000 bp
+* q20_cov / q25_cov / q30_cov (if mean_qscore_template column is present)
 
-  To run without shortening the file name:
-    python calculate_summary_stats_v3.py --size 3.3 --shortname no --dir "*EnTEX*"
+It can operate in two modes:
 
-  To run without appending any string:
-    python calculate_summary_stats_v3.py --size 3.3 --no-append --dir "*EnTEX*"
+1. **File mode** – pass file paths on the command line.
+2. **Directory mode** – pass --dir <pattern> and it will recursively
+   find files starting with "sequencing_summary" or ending
+   with "_summary.txt.gz".
+
+It always prints a CSV table to stdout; you can redirect this to a file.
+
+Example usage
+-------------
+# Human genome (~3.3 Gb) on a single summary file
+python calculate_summary_stats_v3.py --size 3.3 sequencing_summary.txt > stats.csv
+
+# Many samples, recursively under runs/
+python calculate_summary_stats_v3.py --size 3.3 --dir runs --shortname yes --append fast > all_runs_fast.csv
 """
 
-from __future__ import print_function
-import os
-import sys
-import time
+from __future__ import annotations
+import argparse
+import csv
 import gzip
 import glob
-import csv
-from optparse import OptionParser
+import os
+import sys
+from typing import Dict, Iterable, List, Optional, Tuple
 
-def transform_file_field(file_field, shortname_option):
-    """
-    Transforms the file_field based on the shortname_option.
-    If shortname_option is "yes", then:
-      - If file_field is a comma‐separated list (aggregated mode),
-        it transforms each component by splitting on "/" and using the second field.
-      - Otherwise, it does the same for a single file path.
-    If shortname_option is "no", the original file_field is returned.
-    """
-    if shortname_option != "yes":
-        return file_field
 
-    # Handle aggregated mode (multiple file paths separated by commas)
-    if "," in file_field:
-        files_list = file_field.split(",")
-        new_list = []
-        for item in files_list:
-            parts = item.split("/")
-            new_list.append(parts[1] if len(parts) >= 2 else item)
-        return ",".join(new_list)
+# ----------------------------
+# Utility helpers
+# ----------------------------
+
+def open_maybe_gzip(path: str):
+    """Open plain text or .gz transparently in text mode."""
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt")
+    return open(path, "rt")
+
+
+def calc_n50(lengths: List[int]) -> int:
+    """Compute N50 from a list of read lengths (in bases)."""
+    if not lengths:
+        return 0
+    total = sum(lengths)
+    # sort descending
+    lengths_sorted = sorted(lengths, reverse=True)
+    running = 0
+    for L in lengths_sorted:
+        running += L
+        if running >= total / 2.0:
+            return L
+    return 0
+
+
+def transform_file_field(path_str: str, shortname: bool) -> str:
+    """
+    Apply the 'shortname' behavior from the assignment:
+
+    * If shortname is False: return the original string.
+    * If shortname is True:
+        - If path_str contains commas (aggregated mode), treat it as a list of paths
+          and shorten each one.
+        - Otherwise, shorten a single path.
+
+    "Shortening" a path:
+      - Split on "/" and, if there are >= 2 parts, return "parts[-2]/parts[-1]"
+        (i.e., directory/sample, which is usually what you want).
+      - Otherwise return the original path_str.
+    """
+    if not shortname:
+        return path_str
+
+    def _short_one(p: str) -> str:
+        parts = p.split("/")
+        if len(parts) >= 2:
+            return "/".join(parts[-2:])
+        return p
+
+    if "," in path_str:
+        return ",".join(_short_one(p) for p in path_str.split(","))
     else:
-        parts = file_field.split("/")
-        return parts[1] if len(parts) >= 2 else file_field
+        return _short_one(path_str)
 
-def process_single_file(inFile, actual_genome_size):
+
+def genome_bases_from_gb(genome_size_gb: float) -> float:
+    """Convert genome size from Gb to bases."""
+    return genome_size_gb * 1e9
+
+
+# ----------------------------
+# Core parsing + metrics
+# ----------------------------
+
+def parse_summary_file(path: str) -> Tuple[List[int], List[float], List[str]]:
     """
-    Process a single sequencing_summary file and compute statistics.
-    Extracts the first '_'‐delimited field from the pod5 filename column 
-    (either 'filename' or 'filename_pod5') of the first data line
-    and calls that 'flowcell_id'. Returns a dictionary of stats or None.
+    Parse a Dorado sequencing summary file.
+
+    Returns:
+        lengths  – list of read lengths (ints)
+        qscores  – list of per-read mean Q scores (floats); empty if column missing
+        fnames   – list of per-read filename fields (str); used for flowcell_id extraction
     """
-    read_lengths = []
-    bases = 0
-    flowcell_id = None
+    lengths: List[int] = []
+    qscores: List[float] = []
+    fnames: List[str] = []
 
-    # Open (possibly gzipped)    
-    try:
-        if inFile.endswith('.gz'):
-            f = gzip.open(inFile, 'rt')
-        else:
-            f = open(inFile, 'r')
-    except Exception as e:
-        sys.stderr.write("Error opening file %s: %s\n" % (inFile, str(e)))
-        return None
+    with open_maybe_gzip(path) as fh:
+        header_line = fh.readline()
+        if not header_line:
+            raise ValueError(f"{path}: empty file")
 
-    # Read header to find the index of "sequence_length_template" and filename column
-    header = f.readline().strip().split()
-    try:
-        length_index = header.index("sequence_length_template")
-    except ValueError:
-        sys.stderr.write("Error: 'sequence_length_template' not found in header of %s\n" % inFile)
-        f.close()
-        return None
-
-    # Look for filename column - try both "filename" and "filename_pod5"
-    filename_index = None
-    for possible_name in ["filename", "filename_pod5"]:
+        header = header_line.strip().split()
+        # Try to locate the columns we care about
         try:
-            filename_index = header.index(possible_name)
-            break
+            len_idx = header.index("sequence_length_template")
         except ValueError:
-            continue
-    
-    if filename_index is None:
-        sys.stderr.write("Warning: Neither 'filename' nor 'filename_pod5' found in header of %s\n" % inFile)
+            raise ValueError(f"{path}: 'sequence_length_template' column not found in header")
 
-    # Iterate through every data line
-    for line in f:
-        # Skip repeated header lines, if any
-        if 'filename' in line and 'read_id' in line:
-            continue
-
-        parts = line.strip().split()
-        if len(parts) <= length_index:
-            continue
-
-        # On the very first valid data row, grab the pod‐filename (parts[filename_index]),
-        # split on '_', and take the first field as flowcell_id.
-        if flowcell_id is None and filename_index is not None and len(parts) > filename_index:
-            pod_filename = parts[filename_index]        # e.g. "PBE83079_skip_15726cb4_58deb308_0.pod5"
-            flowcell_id = pod_filename.split("_")[0]    # e.g. "PBE83079"
-
-        # Collect read length
-        try:
-            length = int(parts[length_index])
-        except ValueError:
-            continue
-
-        read_lengths.append(length)
-        bases += length
-
-    f.close()
-
-    if not read_lengths:
-        return None
-
-    # Sort descending
-    read_lengths.sort(reverse=True)
-    total_bases = bases
-    total_gigabases = round(total_bases / 1e9, 2)
-    target = total_bases / 2.0
-
-    cumulative = 0
-    n50_val = 0
-    for x in read_lengths:
-        cumulative += x
-        if cumulative >= target:
-            n50_val = x
-            break
-
-    coverage = round(total_bases / actual_genome_size, 2)
-    lt100 = round(sum(i for i in read_lengths if i >= 100000) / actual_genome_size, 2)
-    lt200 = round(sum(i for i in read_lengths if i >= 200000) / actual_genome_size, 2)
-    lt300 = round(sum(i for i in read_lengths if i >= 300000) / actual_genome_size, 2)
-    lt400 = round(sum(i for i in read_lengths if i >= 400000) / actual_genome_size, 2)
-    lt500 = round(sum(i for i in read_lengths if i >= 500000) / actual_genome_size, 2)
-    lt1000 = round(sum(i for i in read_lengths if i >= 1000000) / actual_genome_size, 2)
-    num1000 = len([i for i in read_lengths if i >= 1000000])
-
-    return {
-        'File'        : inFile,
-        'flowcell_id' : flowcell_id or "",
-        'read_N50'    : n50_val,
-        'Gb'          : total_gigabases,
-        'coverage'    : coverage,
-        '100kb+'      : lt100,
-        '200kb+'      : lt200,
-        '300kb+'      : lt300,
-        '400kb+'      : lt400,
-        '500kb+'      : lt500,
-        '1Mb+'        : lt1000,
-        'whales'      : num1000
-    }
-
-def process_aggregated_files(inFile_list, actual_genome_size):
-    """
-    Process multiple sequencing_summary files as a single aggregated group.
-    Extracts the first '_'‐delimited field from the pod5 filename column 
-    (either 'filename' or 'filename_pod5') of the first data line
-    in each file, collects them in a set, and joins with semicolons.
-    Returns a stats dictionary or None.
-    """
-    read_lengths = []
-    bases = 0
-    flowcell_ids = set()
-
-    for inFile in inFile_list:
-        try:
-            if inFile.endswith('.gz'):
-                f = gzip.open(inFile, 'rt')
-            else:
-                f = open(inFile, 'r')
-        except Exception as e:
-            sys.stderr.write("Error opening file %s: %s\n" % (inFile, str(e)))
-            continue
-
-        header = f.readline().strip().split()
-        try:
-            length_index = header.index("sequence_length_template")
-        except ValueError:
-            sys.stderr.write("Error: 'sequence_length_template' not found in header of %s\n" % inFile)
-            f.close()
-            continue
-
-        # Look for filename column - try both "filename" and "filename_pod5"
-        filename_index = None
-        for possible_name in ["filename", "filename_pod5"]:
-            try:
-                filename_index = header.index(possible_name)
+        q_idx: Optional[int] = None
+        for cand in ("mean_qscore_template", "mean_qscore"):
+            if cand in header:
+                q_idx = header.index(cand)
                 break
-            except ValueError:
+
+        fname_idx: Optional[int] = None
+        for cand in ("filename_pod5", "filename"):
+            if cand in header:
+                fname_idx = header.index(cand)
+                break
+
+        for line in fh:
+            if not line.strip():
                 continue
-
-        first_data_line = True
-        for line in f:
-            if 'filename' in line and 'read_id' in line:
+            fields = line.rstrip("\n").split()
+            # Some lines may be malformed; skip them defensively.
+            if len(fields) <= len_idx:
                 continue
-
-            parts = line.strip().split()
-            if len(parts) <= length_index:
-                continue
-
-            # On the very first valid data row of this file, capture the pod filename's prefix
-            if first_data_line and filename_index is not None and len(parts) > filename_index:
-                pod_filename = parts[filename_index]
-                prefix = pod_filename.split("_")[0]
-                flowcell_ids.add(prefix)
-                first_data_line = False
-
             try:
-                length = int(parts[length_index])
+                L = int(fields[len_idx])
             except ValueError:
                 continue
+            lengths.append(L)
 
-            read_lengths.append(length)
-            bases += length
+            if q_idx is not None and len(fields) > q_idx:
+                try:
+                    qscores.append(float(fields[q_idx]))
+                except ValueError:
+                    qscores.append(float("nan"))
+            else:
+                # Keep qscores list aligned with lengths
+                qscores.append(float("nan"))
 
-        f.close()
+            if fname_idx is not None and len(fields) > fname_idx:
+                fnames.append(fields[fname_idx])
+            else:
+                fnames.append("NA")
 
-    if not read_lengths:
-        return None
+    return lengths, qscores, fnames
 
-    read_lengths.sort(reverse=True)
-    total_bases = bases
-    total_gigabases = round(total_bases / 1e9, 2)
-    target = total_bases / 2.0
 
-    cumulative = 0
-    n50_val = 0
-    for x in read_lengths:
-        cumulative += x
-        if cumulative >= target:
-            n50_val = x
-            break
+def extract_flowcell_id(fnames: List[str]) -> str:
+    """
+    Heuristic to derive a 'flowcell_id' from filename fields.
 
-    coverage = round(total_bases / actual_genome_size, 2)
-    lt100 = round(sum(i for i in read_lengths if i >= 100000) / actual_genome_size, 2)
-    lt200 = round(sum(i for i in read_lengths if i >= 200000) / actual_genome_size, 2)
-    lt300 = round(sum(i for i in read_lengths if i >= 300000) / actual_genome_size, 2)
-    lt400 = round(sum(i for i in read_lengths if i >= 400000) / actual_genome_size, 2)
-    lt500 = round(sum(i for i in read_lengths if i >= 500000) / actual_genome_size, 2)
-    lt1000 = round(sum(i for i in read_lengths if i >= 1000000) / actual_genome_size, 2)
-    num1000 = len([i for i in read_lengths if i >= 1000000])
+    Dorado usually stores something like:
+      FLO-MIN123_ABC123/0/0.pod5
+    We take the first token before "_" as the flowcell, e.g. "FLO-MIN123".
 
-    # Join all unique prefixes (should usually all be the same) with semicolons
-    flowcell_str = ";".join(sorted(flowcell_ids)) if flowcell_ids else ""
+    If multiple flowcells occur, we join unique IDs with ";".
+    """
+    ids = set()
+    for f in fnames:
+        if not f or f == "NA":
+            continue
+        # take basename first
+        base = os.path.basename(f)
+        # now take token before first "_"
+        token = base.split("_")[0]
+        ids.add(token)
+    if not ids:
+        return "NA"
+    if len(ids) == 1:
+        return next(iter(ids))
+    return ";".join(sorted(ids))
 
-    return {
-        'File'        : ",".join(inFile_list),
-        'flowcell_id' : flowcell_str,
-        'read_N50'    : n50_val,
-        'Gb'          : total_gigabases,
-        'coverage'    : coverage,
-        '100kb+'      : lt100,
-        '200kb+'      : lt200,
-        '300kb+'      : lt300,
-        '400kb+'      : lt400,
-        '500kb+'      : lt500,
-        '1Mb+'        : lt1000,
-        'whales'      : num1000
-    }
 
-def main(myCommandLine=None):
-    t0 = time.time()
+def compute_metrics_for_lengths(
+    lengths: List[int],
+    qscores: List[float],
+    genome_size_gb: float
+) -> Dict[str, float]:
+    """
+    Given a list of lengths and matching qscores, compute all metrics.
+    """
+    stats: Dict[str, float] = {}
 
-    usageStr = "python %prog [options] sequencing_summary.txt [sequencing_summary2.txt ...]"
-    parser = OptionParser(usage=usageStr, version="%prog 0.0.3")
-    parser.add_option("--size", dest="genome_size", type="float",
-                      help="Genome size in gigabases for coverage calculations (REQUIRED)")
-    parser.add_option("--dir", dest="directory", type="string", default=None,
-                      help="Directory or wildcard pattern to search for directories containing files starting with 'sequencing_summary' or ending with '_summary.txt.gz'")
-    parser.add_option("--shortname", dest="shortname", type="choice", choices=["yes", "no"], default="yes",
-                      help="If 'yes' (default), output only the second field from the file path; if 'no', output the full file path.")
-    parser.add_option("--append", dest="append_str", type="string", default="fast",
-                      help="Optional string to append to the file name (default: fast)")
-    parser.add_option("--no-append", dest="append_str", action="store_const", const="",
-                      help="Do not append any string to the file name (overrides --append)")
-    (options, args) = parser.parse_args()
+    total_bases = float(sum(lengths))
+    total_reads = len(lengths)
+    genome_bases = genome_bases_from_gb(genome_size_gb)
 
-    # Ensure genome size was given
-    if options.genome_size is None:
-        parser.error("--size option is required. Please specify a genome size in gigabases.")
+    stats["total_reads"] = total_reads
+    stats["total_bases"] = total_bases
 
-    # Convert genome size from Gb to bases
-    actual_genome_size = options.genome_size * 1e9
+    n50 = calc_n50(lengths)
+    stats["read_N50"] = n50
 
-    # New header: File, flowcell_id, then the original metrics
-    header = [
-        'File',
-        'flowcell_id',
-        'read_N50',
-        'Gb',
-        'coverage',
-        '100kb+',
-        '200kb+',
-        '300kb+',
-        '400kb+',
-        '500kb+',
-        '1Mb+',
-        'whales'
+    # basic coverage
+    gb = total_bases / 1e9
+    stats["Gb"] = round(gb, 3)
+    stats["coverage"] = round(total_bases / genome_bases, 3) if genome_bases > 0 else 0.0
+
+    # long-read coverage thresholds
+    thresholds = [100_000, 200_000, 300_000, 400_000, 500_000, 1_000_000]
+    cov_labels = [
+        "coverage_100kb_plus",
+        "coverage_200kb_plus",
+        "coverage_300kb_plus",
+        "coverage_400kb_plus",
+        "coverage_500kb_plus",
+        "coverage_1Mb_plus",
     ]
 
-    # Prepare CSV writer
+    for thr, label in zip(thresholds, cov_labels):
+        bases = sum(L for L in lengths if L >= thr)
+        stats[label] = round(bases / genome_bases, 3) if genome_bases > 0 else 0.0
+
+    # whales: reads >= 1 Mb
+    stats["whales"] = sum(1 for L in lengths if L >= 1_000_000)
+
+    # Q-score coverage bins (if qscores present)
+    # We'll compute coverage from reads with Q >=20, >=25, >=30
+    if any(not (q != q) for q in qscores):  # a bit hacky, but checks if we have any non-NaN
+        for thr, label in [(20.0, "q20_cov"), (25.0, "q25_cov"), (30.0, "q30_cov")]:
+            bases = sum(L for L, q in zip(lengths, qscores) if q >= thr and not (q != q))
+            stats[label] = round(bases / genome_bases, 3) if genome_bases > 0 else 0.0
+    else:
+        stats["q20_cov"] = ""
+        stats["q25_cov"] = ""
+        stats["q30_cov"] = ""
+
+    return stats
+
+
+def process_single_file(path: str, genome_size_gb: float) -> Dict[str, object]:
+    """
+    High-level wrapper: parse a single summary file and compute metrics.
+    """
+    lengths, qscores, fnames = parse_summary_file(path)
+    if not lengths:
+        raise ValueError(f"{path}: no valid length records")
+
+    flowcell_id = extract_flowcell_id(fnames)
+    metrics = compute_metrics_for_lengths(lengths, qscores, genome_size_gb)
+
+    result: Dict[str, object] = {}
+    result["File"] = path
+    result["flowcell_id"] = flowcell_id
+    result.update(metrics)
+    return result
+
+
+def aggregate_over_files(paths: Iterable[str], genome_size_gb: float) -> Dict[str, object]:
+    """
+    Combine reads from multiple summary files and compute a single set of metrics.
+    """
+    all_lengths: List[int] = []
+    all_qs: List[float] = []
+    all_fnames: List[str] = []
+
+    for p in paths:
+        lengths, qscores, fnames = parse_summary_file(p)
+        all_lengths.extend(lengths)
+        all_qs.extend(qscores)
+        all_fnames.extend(fnames)
+
+    if not all_lengths:
+        raise ValueError("aggregate_over_files: no valid reads across input files")
+
+    flowcell_id = extract_flowcell_id(all_fnames)
+    metrics = compute_metrics_for_lengths(all_lengths, all_qs, genome_size_gb)
+
+    result: Dict[str, object] = {}
+    result["File"] = ",".join(paths)
+    result["flowcell_id"] = flowcell_id
+    result.update(metrics)
+    return result
+
+
+# ----------------------------
+# Command-line interface
+# ----------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Compute coverage and long-read statistics from Dorado sequencing summary files."
+    )
+    p.add_argument(
+        "--size",
+        type=float,
+        required=True,
+        help="Genome size in gigabases (e.g. 3.3 for human).",
+    )
+    p.add_argument(
+        "--dir",
+        dest="directory",
+        default=None,
+        help="Directory or glob pattern to search recursively for summary files.",
+    )
+    p.add_argument(
+        "--shortname",
+        choices=["yes", "no"],
+        default="yes",
+        help="If 'yes' (default), shorten the 'File' field to directory/sample; if 'no', keep full path.",
+    )
+    p.add_argument(
+        "--append",
+        dest="append_str",
+        default="fast",
+        help="String to append to File label (e.g. fast / hac). Use with --no-append to disable.",
+    )
+    p.add_argument(
+        "--no-append",
+        dest="no_append",
+        action="store_true",
+        help="If set, do not append anything to File label.",
+    )
+    p.add_argument(
+        "files",
+        nargs="*",
+        help="Sequencing summary files (TSV or TSV.GZ). Ignored if --dir is used.",
+    )
+    return p
+
+
+def find_summary_files(root_pattern: str) -> List[str]:
+    """
+    Recursively find summary files under directories matching root_pattern.
+
+    We look for:
+      * any file starting with 'sequencing_summary'
+      * any file ending with '_summary.txt.gz'
+    """
+    result: List[str] = []
+    dirs = glob.glob(root_pattern)
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for path in glob.glob(os.path.join(d, "**", "sequencing_summary*"), recursive=True):
+            if os.path.isfile(path):
+                result.append(path)
+        for path in glob.glob(os.path.join(d, "**", "*_summary.txt.gz"), recursive=True):
+            if os.path.isfile(path):
+                result.append(path)
+    # remove duplicates while preserving order
+    seen = set()
+    uniq: List[str] = []
+    for p in result:
+        if p not in seen:
+            uniq.append(p)
+            seen.add(p)
+    return uniq
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    genome_size_gb: float = args.size
+    shortname_flag = args.shortname == "yes"
+    append_str: Optional[str] = None if args.no_append else args.append_str
+
+    # Build list of (mode, files)
+    if args.directory:
+        files = find_summary_files(args.directory)
+        if not files:
+            sys.stderr.write(f"No summary files found under pattern '{args.directory}'.\n")
+            sys.exit(1)
+    else:
+        files = args.files
+
+    if not files:
+        parser.print_help()
+        sys.exit(1)
+
+    # Define output columns (header)
+    header = [
+        "File",
+        "flowcell_id",
+        "total_reads",
+        "total_bases",
+        "read_N50",
+        "Gb",
+        "coverage",
+        "coverage_100kb_plus",
+        "coverage_200kb_plus",
+        "coverage_300kb_plus",
+        "coverage_400kb_plus",
+        "coverage_500kb_plus",
+        "coverage_1Mb_plus",
+        "whales",
+        "q20_cov",
+        "q25_cov",
+        "q30_cov",
+    ]
+
     writer = csv.writer(sys.stdout)
     writer.writerow(header)
 
-    # Directory‐mode
-    if options.directory:
-        dirs = glob.glob(options.directory)
-        if not dirs:
-            sys.stderr.write("No directories match the pattern: %s\n" % options.directory)
-            sys.exit(1)
+    # Per-file rows
+    for path in files:
+        try:
+            stats = process_single_file(path, genome_size_gb)
+        except Exception as e:
+            sys.stderr.write(f"WARNING: skipping {path}: {e}\n")
+            continue
 
-        for d in dirs:
-            if not os.path.isdir(d):
-                continue
+        # Transform File label
+        stats["File"] = transform_file_field(stats["File"], shortname_flag)
+        if append_str:
+            stats["File"] = f"{stats['File']}_{append_str}"
 
-            seq_summary_files = glob.glob(os.path.join(d, "**", "sequencing_summary*"), recursive=True)
-            summary_files     = glob.glob(os.path.join(d, "**", "*_summary.txt.gz"), recursive=True)
-            files = seq_summary_files + summary_files
+        row = [stats.get(col, "") for col in header]
+        writer.writerow(row)
 
-            if not files:
-                sys.stderr.write("Warning: No sequencing summary files found in directory %s\n" % d)
-                continue
-
-            for f in files:
-                stats = process_single_file(f, actual_genome_size)
-                if stats is None:
-                    continue
-
-                # Shorten "File" if requested
-                stats["File"] = transform_file_field(stats["File"], options.shortname)
-
-                # Append string if provided
-                if options.append_str:
-                    stats["File"] = stats["File"] + "_" + options.append_str
-
-                # Write out all columns
-                row = [str(stats[col]) for col in header]
-                writer.writerow(row)
-
-    # Aggregated mode (explicit file list on command line)
-    elif args:
-        stats = process_aggregated_files(args, actual_genome_size)
-        if stats:
-            stats["File"] = transform_file_field(stats["File"], options.shortname)
-            if options.append_str:
-                stats["File"] = stats["File"] + "_" + options.append_str
-            row = [str(stats[col]) for col in header]
+    # Aggregated across all files (optional but useful for the assignment)
+    if len(files) > 1:
+        try:
+            agg = aggregate_over_files(files, genome_size_gb)
+            agg["File"] = transform_file_field("ALL_FILES", shortname_flag)
+            if append_str:
+                agg["File"] = f"{agg['File']}_{append_str}"
+            row = [agg.get(col, "") for col in header]
             writer.writerow(row)
+        except Exception as e:
+            sys.stderr.write(f"WARNING: could not compute aggregate over all files: {e}\n")
 
-    else:
-        parser.print_help()
-        sys.exit(0)
 
-    sys.stderr.write("Total time for the program: %.3f seconds\n" % (time.time() - t0))
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
-    raise SystemExit
